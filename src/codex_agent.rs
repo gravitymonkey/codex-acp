@@ -10,7 +10,7 @@ use acp::schema::{
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse, SetSessionModelRequest, SetSessionModelResponse,
 };
-use acp::{Agent, Client, ConnectTo, ConnectionTo, Error};
+use acp::{Agent, Client, ConnectTo, ConnectionTo, Error, JsonRpcRequest, JsonRpcResponse};
 use agent_client_protocol as acp;
 use codex_config::{McpServerConfig, McpServerTransportConfig};
 use codex_core::{
@@ -27,6 +27,7 @@ use codex_protocol::{
     ThreadId,
     protocol::{InitialHistory, SessionSource},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -62,6 +63,36 @@ pub struct CodexAgent {
 
 const SESSION_LIST_PAGE_SIZE: usize = 25;
 const SESSION_TITLE_MAX_GRAPHEMES: usize = 120;
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_codex/status", response = CodexStatusResponse)]
+struct CodexStatusRequest {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+struct CodexStatusResponse {
+    adapter: CodexStatusAdapter,
+    auth: Option<CodexStatusAuth>,
+    active_session_ids: Vec<String>,
+    status_snapshot_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CodexStatusAdapter {
+    name: String,
+    version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CodexStatusAuth {
+    auth_mode: String,
+    api_auth_mode: String,
+    account_email: Option<String>,
+    account_id: Option<String>,
+    chatgpt_user_id: Option<String>,
+    plan_type: Option<String>,
+    is_workspace_account: bool,
+    is_fedramp_account: bool,
+}
 
 impl CodexAgent {
     /// Create a new `CodexAgent` with the given configuration
@@ -210,6 +241,21 @@ impl CodexAgent {
                         let agent = agent.clone();
                         cx.spawn(async move {
                             responder.respond_with_result(agent.close_session(request).await)
+                        })?;
+                        Ok(())
+                    }
+                },
+                acp::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let agent = agent.clone();
+                    async move |_request: CodexStatusRequest,
+                                responder,
+                                cx: ConnectionTo<Client>| {
+                        let agent = agent.clone();
+                        cx.spawn(async move {
+                            responder.respond_with_result(agent.codex_status().await)
                         })?;
                         Ok(())
                     }
@@ -429,22 +475,57 @@ impl CodexAgent {
             .unwrap_or_else(|| env::temp_dir().join("codex-acp-auth-status.json"))
     }
 
+    async fn auth_status(&self) -> Option<CodexStatusAuth> {
+        let auth = self.auth_manager.auth().await;
+        auth.as_ref().map(|auth| CodexStatusAuth {
+            auth_mode: format!("{:?}", auth.auth_mode()),
+            api_auth_mode: format!("{:?}", auth.api_auth_mode()),
+            account_email: auth.get_account_email(),
+            account_id: auth.get_account_id(),
+            chatgpt_user_id: auth.get_chatgpt_user_id(),
+            plan_type: auth.account_plan_type().map(|plan| format!("{:?}", plan)),
+            is_workspace_account: auth.is_workspace_account(),
+            is_fedramp_account: auth.is_fedramp_account(),
+        })
+    }
+
+    async fn codex_status(&self) -> Result<CodexStatusResponse, Error> {
+        drop(self.write_status_snapshot("status_request", None).await);
+
+        let active_session_ids = self
+            .sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|id| id.0.as_ref().to_string())
+            .collect();
+
+        Ok(CodexStatusResponse {
+            adapter: CodexStatusAdapter {
+                name: "codex-acp".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            auth: self.auth_status().await,
+            active_session_ids,
+            status_snapshot_path: Self::status_snapshot_path().display().to_string(),
+        })
+    }
+
     async fn write_status_snapshot(
         &self,
         event: &str,
         session_id: Option<&SessionId>,
     ) -> std::io::Result<()> {
-        let auth = self.auth_manager.auth().await;
-        let auth_snapshot = auth.as_ref().map(|auth| {
+        let auth_snapshot = self.auth_status().await.map(|auth| {
             json!({
-                "auth_mode": format!("{:?}", auth.auth_mode()),
-                "api_auth_mode": format!("{:?}", auth.api_auth_mode()),
-                "account_email": auth.get_account_email(),
-                "account_id": auth.get_account_id(),
-                "chatgpt_user_id": auth.get_chatgpt_user_id(),
-                "plan_type": auth.account_plan_type().map(|plan| format!("{:?}", plan)),
-                "is_workspace_account": auth.is_workspace_account(),
-                "is_fedramp_account": auth.is_fedramp_account(),
+                "auth_mode": auth.auth_mode,
+                "api_auth_mode": auth.api_auth_mode,
+                "account_email": auth.account_email,
+                "account_id": auth.account_id,
+                "chatgpt_user_id": auth.chatgpt_user_id,
+                "plan_type": auth.plan_type,
+                "is_workspace_account": auth.is_workspace_account,
+                "is_fedramp_account": auth.is_fedramp_account,
             })
         });
 
